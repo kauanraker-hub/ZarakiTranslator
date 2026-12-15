@@ -1,0 +1,48 @@
+{
+  "expo": {
+    "name": "Tradutor de Doujinshi",
+    "slug": "tradutor-doujinshi",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./icon.png",
+    "userInterfaceStyle": "dark",
+    "newArchEnabled": false,
+    "splash": {
+      "image": "./splash.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#101116"
+    },
+    "android": {
+      "package": "com.tradutordoujinshi.app",
+      "adaptiveIcon": {
+        "foregroundImage": "./adaptive-icon.png",
+        "backgroundColor": "#101116"
+      }
+    },
+    "plugins": [
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "compileSdkVersion": 34,
+            "targetSdkVersion": 34,
+            "minSdkVersion": 24,
+            "buildToolsVersion": "34.0.0"
+          }
+        }
+      ],
+      [
+        "expo-image-picker",
+        { "photosPermission": "O app precisa das suas fotos para escolher a página a traduzir." }
+      ],
+      [
+        "expo-media-library",
+        {
+          "photosPermission": "O app precisa acessar suas fotos.",
+          "savePhotosPermission": "O app precisa salvar a página traduzida na galeria.",
+          "isAccessMediaLocationEnabled": false
+        }
+      ]
+    ]
+  }
+}
