@@ -30,6 +30,34 @@ const LANGS = [
 ];
 const HAS_JP = /[぀-ヿ㐀-鿿ｦ-ﾟ]/;
 
+// Idioma do texto da imagem: [nome, idioma do tradutor, alfabeto da leitura, escreve sem espaços?]
+const T = TextRecognitionScript;
+const SOURCES = [
+  ['Japonês', TranslateLanguage.JAPANESE, T.JAPANESE, true],
+  ['Chinês', TranslateLanguage.CHINESE, T.CHINESE, true],
+  ['Coreano', TranslateLanguage.KOREAN, T.KOREAN, false],
+  ['Inglês', TranslateLanguage.ENGLISH, T.LATIN, false],
+  ['Espanhol', TranslateLanguage.SPANISH, T.LATIN, false],
+  ['Francês', TranslateLanguage.FRENCH, T.LATIN, false],
+  ['Alemão', TranslateLanguage.GERMAN, T.LATIN, false],
+  ['Italiano', TranslateLanguage.ITALIAN, T.LATIN, false],
+  ['Português', TranslateLanguage.PORTUGUESE, T.LATIN, false],
+  ['Indonésio', TranslateLanguage.INDONESIAN, T.LATIN, false],
+  ['Hindi', TranslateLanguage.HINDI, T.DEVANAGARI, false],
+];
+// ignora trechos que são só símbolos ou números
+function hasText(t) {
+  for (const ch of t) {
+    const c = ch.codePointAt(0);
+    if (
+      (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 0xc0 && c <= 0x24f) ||
+      (c >= 0x900 && c <= 0x97f) || (c >= 0x3040 && c <= 0x30ff) || (c >= 0x3400 && c <= 0x9fff) ||
+      (c >= 0xac00 && c <= 0xd7af) || (c >= 0xff66 && c <= 0xff9f)
+    ) return true;
+  }
+  return false;
+}
+
 const C = { bg: '#101116', card: '#191a21', line: '#2c2e38', ink: '#f1f2f6', mute: '#a0a4b2', acc: '#ff5a4d', accInk: '#1a0705', soft: '#2a1715' };
 
 function Btn({ title, onPress, disabled, kind }) {
@@ -66,6 +94,7 @@ export default function App() {
   const [img, setImg] = useState(null); // { uri, sk }
   const [blocks, setBlocks] = useState([]);
   const [lang, setLang] = useState(LANGS[0]);
+  const [src, setSrc] = useState(SOURCES[0]);
   const [fontId, setFontId] = useState(FONTS[0].id);
   const [scale, setScale] = useState(100);
   const [stroke, setStroke] = useState(55);
@@ -101,25 +130,27 @@ export default function App() {
 
   const translate = async () => {
     if (!img || busy) return;
+    if (src[1] === lang[1]) return say('O idioma do texto e o da tradução são o mesmo. Escolha idiomas diferentes.', true);
     setBusy(true);
     say('Lendo o texto da página…');
     try {
-      const rec = await TextRecognition.recognize(img.uri, TextRecognitionScript.JAPANESE);
-      const found = (rec.blocks || []).filter((b) => b.frame && HAS_JP.test(b.text));
+      const rec = await TextRecognition.recognize(img.uri, src[2]);
+      const found = (rec.blocks || []).filter((b) => b.frame && hasText(b.text));
       if (!found.length) {
         setBlocks([]);
         setResult(null);
-        say('Não encontrei texto em japonês nessa página.');
+        say('Não encontrei texto nessa página. Confira se o idioma do texto da imagem está certo.');
         return;
       }
       const out = [];
       for (let i = 0; i < found.length; i++) {
         const b = found[i];
         say(`Traduzindo trecho ${i + 1} de ${found.length}…`);
-        const original = b.lines?.length ? b.lines.map((l) => l.text).join('') : b.text.replace(/\s+/g, '');
+        const sep = src[3] ? '' : ' ';
+        const original = b.lines?.length ? b.lines.map((l) => l.text).join(sep) : b.text.replace(/\s+/g, sep);
         const tr = await TranslateText.translate({
           text: original,
-          sourceLanguage: TranslateLanguage.JAPANESE,
+          sourceLanguage: src[1],
           targetLanguage: lang[1],
           downloadModelIfNeeded: true,
         });
@@ -184,10 +215,18 @@ export default function App() {
       <StatusBar barStyle="light-content" backgroundColor={C.bg} />
       <ScrollView contentContainerStyle={s.pad} keyboardShouldPersistTaps="handled">
         <Text style={s.h1}>Tradutor de doujinshi</Text>
-        <Text style={s.sub}>Funciona offline: lê o japonês e traduz no próprio celular.</Text>
+        <Text style={s.sub}>Funciona offline: lê o texto da imagem e traduz no próprio celular.</Text>
 
         <View style={s.card}>
           <Btn title={img ? 'Trocar página' : 'Escolher página'} onPress={pick} kind={img ? 'sec' : undefined} />
+          <Text style={s.label}>Idioma do texto da imagem</Text>
+          <View style={s.chips}>
+            {SOURCES.map((l) => (
+              <Pressable key={l[1]} onPress={() => setSrc(l)} style={[s.chip, src[1] === l[1] && s.chipOn]}>
+                <Text style={[s.chipTxt, src[1] === l[1] && { color: C.ink }]}>{l[0]}</Text>
+              </Pressable>
+            ))}
+          </View>
           <Text style={s.label}>Traduzir para</Text>
           <View style={s.chips}>
             {LANGS.map((l) => (
