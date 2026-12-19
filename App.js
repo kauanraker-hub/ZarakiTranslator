@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Image,
+  PanResponder,
   Pressable,
   SafeAreaView,
   ScrollView,
@@ -17,7 +18,7 @@ import * as MediaLibrary from 'expo-media-library';
 import * as FileSystem from 'expo-file-system';
 import TextRecognition, { TextRecognitionScript } from '@react-native-ml-kit/text-recognition';
 import TranslateText, { TranslateLanguage } from '@react-native-ml-kit/translate-text';
-import { FONTS, loadImage, renderPage } from './render';
+import { FONTS, loadImage, prepareForOcr, renderPage } from './render';
 
 const LANGS = [
   ['Português', TranslateLanguage.PORTUGUESE],
@@ -28,7 +29,6 @@ const LANGS = [
   ['Deutsch', TranslateLanguage.GERMAN],
   ['Indonesia', TranslateLanguage.INDONESIAN],
 ];
-const HAS_JP = /[぀-ヿ㐀-鿿ｦ-ﾟ]/;
 
 // Idioma do texto da imagem: [nome, idioma do tradutor, alfabeto da leitura, escreve sem espaços?]
 const T = TextRecognitionScript;
@@ -45,6 +45,7 @@ const SOURCES = [
   ['Indonésio', TranslateLanguage.INDONESIAN, T.LATIN, false],
   ['Hindi', TranslateLanguage.HINDI, T.DEVANAGARI, false],
 ];
+
 // ignora trechos que são só símbolos ou números
 function hasText(t) {
   for (const ch of t) {
@@ -56,6 +57,29 @@ function hasText(t) {
     ) return true;
   }
   return false;
+}
+
+// Traduz todos os trechos de uma vez (uma chamada só é bem mais rápida que uma por trecho).
+// Se o tradutor devolver um número de linhas diferente, traduz um por um, em paralelo.
+async function translateAll(texts, from, to) {
+  const one = async (text) =>
+    String(
+      (await TranslateText.translate({ text, sourceLanguage: from, targetLanguage: to, downloadModelIfNeeded: true })) || ''
+    );
+  if (texts.length === 1) return [await one(texts[0])];
+  const whole = await one(texts.join('\n'));
+  const parts = whole.split('\n');
+  if (parts.length === texts.length) return parts.map((p) => p.trim());
+  const out = new Array(texts.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < texts.length) {
+      const i = next++;
+      out[i] = await one(texts[i]);
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+  return out;
 }
 
 const C = { bg: '#101116', card: '#191a21', line: '#2c2e38', ink: '#f1f2f6', mute: '#a0a4b2', acc: '#ff5a4d', accInk: '#1a0705', soft: '#2a1715' };
@@ -73,7 +97,7 @@ function Btn({ title, onPress, disabled, kind }) {
   );
 }
 
-function Stepper({ label, value, text, onMinus, onPlus }) {
+function Stepper({ label, text, onMinus, onPlus }) {
   return (
     <View style={s.stepRow}>
       <Text style={s.stepLabel}>{label}</Text>
@@ -81,12 +105,20 @@ function Stepper({ label, value, text, onMinus, onPlus }) {
         <Pressable style={s.stepBtn} onPress={onMinus} accessibilityLabel={label + ' menos'}>
           <Text style={s.stepBtnTxt}>−</Text>
         </Pressable>
-        <Text style={s.stepVal}>{text ?? value}</Text>
+        <Text style={s.stepVal}>{text}</Text>
         <Pressable style={s.stepBtn} onPress={onPlus} accessibilityLabel={label + ' mais'}>
           <Text style={s.stepBtnTxt}>+</Text>
         </Pressable>
       </View>
     </View>
+  );
+}
+
+function Arrow({ label, onPress }) {
+  return (
+    <Pressable style={s.stepBtn} onPress={onPress} accessibilityLabel={'Mover ' + label}>
+      <Text style={s.stepBtnTxt}>{label}</Text>
+    </Pressable>
   );
 }
 
@@ -100,17 +132,75 @@ export default function App() {
   const [stroke, setStroke] = useState(55);
   const [upper, setUpper] = useState(true);
   const [invert, setInvert] = useState(false);
+  const [fast, setFast] = useState(true);
   const [showOrig, setShowOrig] = useState(false);
   const [result, setResult] = useState(null); // { uri, width, height }
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
   const [err, setErr] = useState(false);
+  const [sel, setSel] = useState(null);
+  const [drag, setDrag] = useState({ x: 0, y: 0 });
+  const [dragging, setDragging] = useState(false);
+  const [pw, setPw] = useState(0);
   const tick = useRef(0);
+  const blocksRef = useRef([]);
+  const sRef = useRef(1);
+  const hitRef = useRef(null);
+  const panRef = useRef(null);
+
+  blocksRef.current = blocks;
+  sRef.current = img && pw ? pw / img.sk.width() : 1;
 
   const say = (t, bad) => {
     setStatus(t);
     setErr(!!bad);
   };
+
+  // arrastar o texto na página: toque num texto e arraste
+  if (!panRef.current) {
+    const hitTest = (e) => {
+      const sc = sRef.current;
+      const tx = e.nativeEvent.locationX / sc;
+      const ty = e.nativeEvent.locationY / sc;
+      const m = 28 / sc;
+      let best = null;
+      let area = Infinity;
+      blocksRef.current.forEach((b, i) => {
+        const x = b.x + (b.dx || 0);
+        const y = b.y + (b.dy || 0);
+        if (tx >= x - m && tx <= x + b.w + m && ty >= y - m && ty <= y + b.h + m && b.w * b.h < area) {
+          best = i;
+          area = b.w * b.h;
+        }
+      });
+      return best;
+    };
+    const finish = (g) => {
+      const i = hitRef.current;
+      hitRef.current = null;
+      setDragging(false);
+      setDrag({ x: 0, y: 0 });
+      if (i != null && (Math.abs(g.dx) > 1 || Math.abs(g.dy) > 1)) {
+        const sc = sRef.current;
+        setBlocks((bs) => bs.map((b, j) => (j === i ? { ...b, dx: (b.dx || 0) + g.dx / sc, dy: (b.dy || 0) + g.dy / sc } : b)));
+      }
+    };
+    panRef.current = PanResponder.create({
+      onStartShouldSetPanResponder: (e) => {
+        hitRef.current = hitTest(e);
+        return hitRef.current != null;
+      },
+      onPanResponderTerminationRequest: () => false,
+      onPanResponderGrant: () => {
+        setSel(hitRef.current);
+        setDragging(true);
+        setDrag({ x: 0, y: 0 });
+      },
+      onPanResponderMove: (e, g) => setDrag({ x: g.dx, y: g.dy }),
+      onPanResponderRelease: (e, g) => finish(g),
+      onPanResponderTerminate: (e, g) => finish(g),
+    });
+  }
 
   const pick = async () => {
     try {
@@ -121,6 +211,7 @@ export default function App() {
       setImg({ uri, sk });
       setBlocks([]);
       setResult(null);
+      setSel(null);
       setShowOrig(false);
       say('Página carregada. Toque em Traduzir.');
     } catch (e) {
@@ -134,7 +225,16 @@ export default function App() {
     setBusy(true);
     say('Lendo o texto da página…');
     try {
-      const rec = await TextRecognition.recognize(img.uri, src[2]);
+      const t0 = Date.now();
+      const prep = await prepareForOcr(img.sk, img.uri, fast ? 1500 : 2400);
+      let rec;
+      try {
+        rec = await TextRecognition.recognize(prep.uri, src[2]);
+      } finally {
+        if (prep.temp) FileSystem.deleteAsync(prep.uri, { idempotent: true }).catch(() => {});
+      }
+      const t1 = Date.now();
+      const inv = prep.inv;
       const found = (rec.blocks || []).filter((b) => b.frame && hasText(b.text));
       if (!found.length) {
         setBlocks([]);
@@ -142,22 +242,26 @@ export default function App() {
         say('Não encontrei texto nessa página. Confira se o idioma do texto da imagem está certo.');
         return;
       }
-      const out = [];
-      for (let i = 0; i < found.length; i++) {
-        const b = found[i];
-        say(`Traduzindo trecho ${i + 1} de ${found.length}…`);
-        const sep = src[3] ? '' : ' ';
-        const original = b.lines?.length ? b.lines.map((l) => l.text).join(sep) : b.text.replace(/\s+/g, sep);
-        const tr = await TranslateText.translate({
-          text: original,
-          sourceLanguage: src[1],
-          targetLanguage: lang[1],
-          downloadModelIfNeeded: true,
-        });
-        out.push({ original, tr: String(tr || ''), x: b.frame.left, y: b.frame.top, w: b.frame.width, h: b.frame.height });
-      }
+      say(`Traduzindo ${found.length} trecho(s)…`);
+      const sep = src[3] ? '' : ' ';
+      const originals = found.map((b) => (b.lines?.length ? b.lines.map((l) => l.text).join(sep) : b.text.replace(/\s+/g, sep)).replace(/\n/g, sep));
+      const trs = await translateAll(originals, src[1], lang[1]);
+      const t2 = Date.now();
+      const out = found.map((b, i) => ({
+        original: originals[i],
+        tr: trs[i] || '',
+        x: b.frame.left * inv,
+        y: b.frame.top * inv,
+        w: b.frame.width * inv,
+        h: b.frame.height * inv,
+        dx: 0,
+        dy: 0,
+        bs: 1,
+      }));
+      setSel(null);
       setBlocks(out);
-      say(`${out.length} trecho(s) traduzido(s).`);
+      const sec = (a, b) => ((b - a) / 1000).toFixed(1) + ' s';
+      say(`${out.length} trecho(s) traduzido(s). Leitura ${sec(t0, t1)}, tradução ${sec(t1, t2)}.`);
     } catch (e) {
       say(
         'Não consegui traduzir. Na primeira vez para cada idioma é preciso internet para baixar o pacote (cerca de 30 MB). Depois funciona offline.',
@@ -168,14 +272,14 @@ export default function App() {
     }
   };
 
-  // redesenha a página quando algo muda (com um pequeno atraso para não travar)
+  // redesenha a página quando algo muda (versão menor, para responder rápido)
   useEffect(() => {
     if (!img || !blocks.length) return;
     const my = ++tick.current;
     const id = setTimeout(async () => {
       try {
         const font = FONTS.find((f) => f.id === fontId);
-        const r = await renderPage(img.sk, blocks, font, { scale: scale / 100, stroke: stroke / 100, upper, invert });
+        const r = await renderPage(img.sk, blocks, font, { scale: scale / 100, stroke: stroke / 100, upper, invert }, 1600, 85);
         if (my !== tick.current) {
           FileSystem.deleteAsync(r.uri, { idempotent: true }).catch(() => {});
           return;
@@ -187,33 +291,45 @@ export default function App() {
       } catch (e) {
         say('Não consegui desenhar a tradução.', true);
       }
-    }, 250);
+    }, 200);
     return () => clearTimeout(id);
   }, [img, blocks, fontId, scale, stroke, upper, invert]);
 
+  // salva na galeria em tamanho cheio
   const save = async () => {
-    if (!result) return;
+    if (!img || !blocks.length) return;
     try {
       const perm = await MediaLibrary.requestPermissionsAsync(true);
       if (!perm.granted) return say('Sem permissão para salvar na galeria.', true);
-      await MediaLibrary.saveToLibraryAsync(result.uri);
+      say('Preparando a imagem para salvar…');
+      const font = FONTS.find((f) => f.id === fontId);
+      const full = await renderPage(img.sk, blocks, font, { scale: scale / 100, stroke: stroke / 100, upper, invert }, 2400, 93);
+      await MediaLibrary.saveToLibraryAsync(full.uri);
+      FileSystem.deleteAsync(full.uri, { idempotent: true }).catch(() => {});
       say('Imagem salva na galeria.');
     } catch (e) {
       say('Não consegui salvar na galeria.', true);
     }
   };
 
-  const edit = useCallback((i, text) => {
-    setBlocks((bs) => bs.map((b, j) => (j === i ? { ...b, tr: text } : b)));
-  }, []);
+  const edit = (i, text) => setBlocks((bs) => bs.map((b, j) => (j === i ? { ...b, tr: text } : b)));
+  const patchSel = (fn) => {
+    if (sel == null) return;
+    setBlocks((bs) => bs.map((b, j) => (j === sel ? fn(b) : b)));
+  };
+  const step = img ? img.sk.width() * 0.004 : 4;
+  const nudge = (ax, ay) => patchSel((b) => ({ ...b, dx: (b.dx || 0) + ax * step, dy: (b.dy || 0) + ay * step }));
+  const resize = (d) => patchSel((b) => ({ ...b, bs: Math.min(3, Math.max(0.4, (b.bs || 1) + d)) }));
 
   const shown = showOrig || !result ? img?.uri : result.uri;
   const ratio = result ? result.width / result.height : img ? img.sk.width() / img.sk.height() : 1;
+  const sb = sel != null ? blocks[sel] : null;
+  const sc = sRef.current;
 
   return (
     <SafeAreaView style={s.root}>
       <StatusBar barStyle="light-content" backgroundColor={C.bg} />
-      <ScrollView contentContainerStyle={s.pad} keyboardShouldPersistTaps="handled">
+      <ScrollView contentContainerStyle={s.pad} keyboardShouldPersistTaps="handled" scrollEnabled={!dragging}>
         <Text style={s.h1}>Tradutor de doujinshi</Text>
         <Text style={s.sub}>Funciona offline: lê o texto da imagem e traduz no próprio celular.</Text>
 
@@ -235,6 +351,10 @@ export default function App() {
               </Pressable>
             ))}
           </View>
+          <View style={s.sw}>
+            <Text style={s.stepLabel}>Leitura rápida (página reduzida)</Text>
+            <Switch value={fast} onValueChange={setFast} trackColor={{ true: C.acc, false: C.line }} />
+          </View>
           <Btn title={busy ? 'Traduzindo…' : 'Traduzir'} onPress={translate} disabled={!img || busy} />
           {busy ? <ActivityIndicator color={C.acc} style={{ marginTop: 10 }} /> : null}
           {status ? <Text style={[s.status, err && { color: C.acc }]}>{status}</Text> : null}
@@ -242,7 +362,31 @@ export default function App() {
 
         {img ? (
           <View style={s.card}>
-            <Image source={{ uri: shown }} style={{ width: '100%', aspectRatio: ratio, borderRadius: 8, backgroundColor: '#000' }} resizeMode="contain" />
+            <View
+              onLayout={(e) => setPw(e.nativeEvent.layout.width)}
+              style={{ width: '100%' }}
+              {...(result && !showOrig ? panRef.current.panHandlers : {})}
+            >
+              <View pointerEvents="none">
+                <Image source={{ uri: shown }} style={{ width: '100%', aspectRatio: ratio, borderRadius: 8, backgroundColor: '#000' }} resizeMode="contain" />
+              </View>
+              {result && !showOrig && sb ? (
+                <View
+                  pointerEvents="none"
+                  style={{
+                    position: 'absolute',
+                    left: (sb.x + (sb.dx || 0)) * sc + (dragging ? drag.x : 0),
+                    top: (sb.y + (sb.dy || 0)) * sc + (dragging ? drag.y : 0),
+                    width: sb.w * sc,
+                    height: sb.h * sc,
+                    borderWidth: 2,
+                    borderColor: C.acc,
+                    borderStyle: 'dashed',
+                    borderRadius: 4,
+                  }}
+                />
+              ) : null}
+            </View>
             {result ? (
               <View style={s.row}>
                 <View style={s.seg}>
@@ -256,6 +400,32 @@ export default function App() {
                 <Btn title="Salvar na galeria" onPress={save} />
               </View>
             ) : null}
+          </View>
+        ) : null}
+
+        {blocks.length ? (
+          <View style={s.card}>
+            <Text style={s.h2}>Mover e centralizar</Text>
+            <Text style={s.note}>Na página, toque num texto e arraste para o lugar que quiser. A moldura tracejada mostra qual está selecionado.</Text>
+            {sb ? (
+              <View style={{ gap: 10 }}>
+                <Text style={s.orig} numberOfLines={2}>Selecionado: {sb.tr}</Text>
+                <View style={{ alignItems: 'center', gap: 6 }}>
+                  <Arrow label="↑" onPress={() => nudge(0, -1)} />
+                  <View style={{ flexDirection: 'row', gap: 6, alignItems: 'center' }}>
+                    <Arrow label="←" onPress={() => nudge(-1, 0)} />
+                    <Pressable style={[s.stepBtn, { width: 120 }]} onPress={() => patchSel((b) => ({ ...b, dx: 0, dy: 0 }))}>
+                      <Text style={s.stepLabel}>Centralizar</Text>
+                    </Pressable>
+                    <Arrow label="→" onPress={() => nudge(1, 0)} />
+                  </View>
+                  <Arrow label="↓" onPress={() => nudge(0, 1)} />
+                </View>
+                <Stepper label="Tamanho deste texto" text={Math.round((sb.bs || 1) * 100) + '%'} onMinus={() => resize(-0.1)} onPlus={() => resize(0.1)} />
+              </View>
+            ) : (
+              <Text style={s.status}>Nenhum texto selecionado.</Text>
+            )}
           </View>
         ) : null}
 
@@ -287,9 +457,16 @@ export default function App() {
             <Text style={s.h2}>Textos da página</Text>
             <Text style={s.note}>Corrija qualquer fala aqui e a página se atualiza.</Text>
             {blocks.map((b, i) => (
-              <View key={i} style={s.item}>
+              <View key={i} style={[s.item, sel === i && { borderLeftWidth: 3, borderLeftColor: C.acc, paddingLeft: 8 }]}>
                 <Text style={s.orig}>{b.original}</Text>
-                <TextInput style={s.input} multiline value={b.tr} onChangeText={(t) => edit(i, t)} placeholderTextColor={C.mute} />
+                <TextInput
+                  style={s.input}
+                  multiline
+                  value={b.tr}
+                  onFocus={() => setSel(i)}
+                  onChangeText={(t) => edit(i, t)}
+                  placeholderTextColor={C.mute}
+                />
               </View>
             ))}
           </View>

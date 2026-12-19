@@ -33,6 +33,25 @@ export async function loadImage(uri) {
   return img;
 }
 
+// Reduz páginas muito grandes antes da leitura: o OCR fica bem mais rápido e continua preciso.
+export async function prepareForOcr(img, uri, maxSide = 2000) {
+  const iw = img.width();
+  const ih = img.height();
+  const long = Math.max(iw, ih);
+  if (long <= maxSide) return { uri, inv: 1, temp: false };
+  const k = maxSide / long;
+  const W = Math.round(iw * k);
+  const H = Math.round(ih * k);
+  const surface = Skia.Surface.Make(W, H);
+  if (!surface) return { uri, inv: 1, temp: false };
+  surface.getCanvas().drawImageRect(img, Skia.XYWHRect(0, 0, iw, ih), Skia.XYWHRect(0, 0, W, H), Skia.Paint());
+  surface.flush();
+  const b64 = surface.makeImageSnapshot().encodeToBase64(ImageFormat.JPEG, 90);
+  const out = FileSystem.cacheDirectory + 'ocr-' + Date.now() + '.jpg';
+  await FileSystem.writeAsStringAsync(out, b64, { encoding: FileSystem.EncodingType.Base64 });
+  return { uri: out, inv: iw / W, temp: true };
+}
+
 function wrapText(font, text, maxW) {
   const words = text.split(/\s+/).filter(Boolean);
   const lines = [];
@@ -90,19 +109,20 @@ function layout(b, tf, o, W, H) {
       lines = L;
     }
   }
-  if (o.scale !== 1) {
-    size = Math.max(7, size * o.scale);
+  const sc = o.scale * (b.bs || 1);
+  if (sc !== 1) {
+    size = Math.max(7, size * sc);
     font = mk(size);
-    lines = wrapText(font, txt, wrapW * o.scale);
+    lines = wrapText(font, txt, wrapW * sc);
   }
-  return { lines, font, size, cx: b.x + b.w / 2, cy: b.y + b.h / 2 };
+  return { lines, font, size, cx: b.x + b.w / 2 + b.dx, cy: b.y + b.h / 2 + b.dy };
 }
 
 // Desenha a página com as traduções por cima (o texto original continua visível por baixo).
-export async function renderPage(img, blocks, fontDef, o) {
+export async function renderPage(img, blocks, fontDef, o, maxSide = 2400, quality = 93) {
   const iw = img.width();
   const ih = img.height();
-  const k = Math.min(1, 2400 / Math.max(iw, ih));
+  const k = Math.min(1, maxSide / Math.max(iw, ih));
   const W = Math.round(iw * k);
   const H = Math.round(ih * k);
   const surface = Skia.Surface.Make(W, H);
@@ -121,7 +141,16 @@ export async function renderPage(img, blocks, fontDef, o) {
   line.setColor(Skia.Color(dark ? '#ffffff' : '#000000'));
   for (const raw of blocks) {
     if (!raw.tr || !raw.tr.trim()) continue;
-    const b = { tr: raw.tr, x: raw.x * k, y: raw.y * k, w: Math.max(4, raw.w * k), h: Math.max(4, raw.h * k) };
+    const b = {
+      tr: raw.tr,
+      x: raw.x * k,
+      y: raw.y * k,
+      w: Math.max(4, raw.w * k),
+      h: Math.max(4, raw.h * k),
+      dx: (raw.dx || 0) * k,
+      dy: (raw.dy || 0) * k,
+      bs: raw.bs || 1,
+    };
     const { lines, font, size, cx, cy } = layout(b, tf, o, W, H);
     const lh = size * 1.12;
     const top = cy - (lines.length * lh) / 2;
@@ -135,7 +164,7 @@ export async function renderPage(img, blocks, fontDef, o) {
   }
   surface.flush();
   const snap = surface.makeImageSnapshot();
-  const b64 = snap.encodeToBase64(ImageFormat.JPEG, 93);
+  const b64 = snap.encodeToBase64(ImageFormat.JPEG, quality);
   const uri = FileSystem.cacheDirectory + 'pagina-' + Date.now() + '.jpg';
   await FileSystem.writeAsStringAsync(uri, b64, { encoding: FileSystem.EncodingType.Base64 });
   return { uri, width: W, height: H };
